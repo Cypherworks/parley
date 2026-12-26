@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # SwiftTerm has a Metal shader, and the runner may lack the tools to compile it.
+      # Compiles SwiftTerm's Metal shader. The runner may not have it.
       - run: xcodebuild -downloadComponent MetalToolchain
       - run: >-
           xcodebuild build -project Parley.xcodeproj -scheme Parley
