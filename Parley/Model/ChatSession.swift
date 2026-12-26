@@ -261,10 +261,10 @@ final class ChatSession {
             phase = .ended(reason)
             return
         }
+        transcript.processEnded()
         // Someone may have asked to reconnect meanwhile.
         guard case .ended = phase else { return }
         setRun(nil)
-        transcript.processEnded()
         phase = .ended(nil)
     }
 
@@ -381,7 +381,7 @@ final class ChatSession {
     func allow(_ request: PermissionRequest, always: Bool) async {
         let rules = always ? request.suggestedRules : []
         // Before sending: a connection that drops now may still have carried the answer.
-        rememberAllowed(request.requestId)
+        if input != nil { rememberAllowed(request.requestId) }
         guard await deliver(
             Outgoing.allow(requestId: request.requestId, input: request.input, rules: rules), failure: Self.unanswered)
         else { return }

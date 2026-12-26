@@ -16,7 +16,9 @@ struct TranscriptItemView: View {
         case .tool(let call):
             ToolCallView(call: call)
         case .permission(let request):
-            PermissionCard(request: request, session: session)
+            PermissionCard(
+                request: request, session: session,
+                wasAllowedEarlier: session.transcript.allowedEarlier.contains(request.requestId))
         case .question(let request):
             QuestionCard(request: request, session: session)
         case .notice(let text, let isError):
@@ -177,12 +179,8 @@ private struct ToolCallView: View {
 private struct PermissionCard: View {
     let request: PermissionRequest
     let session: ChatSession
+    let wasAllowedEarlier: Bool
     @Environment(\.runInShell) private var runInShell
-
-    /// Allowed once already, and asked about again since. Claude Code goes by the first answer.
-    private var mayBeUnderWay: Bool {
-        [.pending, .denied].contains(request.state) && session.transcript.allowedEarlier.contains(request.requestId)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -208,7 +206,8 @@ private struct PermissionCard: View {
                 Button("Run It Myself in Shell", systemImage: "apple.terminal") { runInShell(command) }
                     .font(.footnote)
             }
-            if mayBeUnderWay {
+            // Claude Code goes by the first answer.
+            if wasAllowedEarlier, [.pending, .denied].contains(request.state) {
                 Label("You allowed this before, so Claude may already be running it. Denying won't stop it; Stop does.",
                     systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote.weight(.semibold))

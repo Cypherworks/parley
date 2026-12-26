@@ -21,7 +21,13 @@ final class HostStore {
 
     func save(_ host: Host) {
         if let index = hosts.firstIndex(where: { $0.id == host.id }) {
+            let current = hosts[index]
             hosts[index] = host
+            // A chat may have changed these while the editor was open.
+            hosts[index].permissionMode = current.permissionMode
+            hosts[index].lastSessionId = current.lastSessionId
+            hosts[index].runId = current.runId
+            hosts[index].allowedRequests = current.allowedRequests
         } else {
             hosts.append(host)
         }

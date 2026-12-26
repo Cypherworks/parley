@@ -27,8 +27,9 @@ extension PermissionRequest {
         public var hidden: String? {
             guard let preview else { return nil }
             let lines = lineCount - preview.split(separator: "\n", omittingEmptySubsequences: false).count
-            if lines > 0 { return "\(lines) more line\(lines == 1 ? "" : "s") not shown" }
-            return "\(text.count - preview.count) more characters not shown"
+            let characters = text.count - preview.count
+            if lines > 0 { return "\(lines) more line\(lines == 1 ? "" : "s") (\(characters) characters) not shown" }
+            return "\(characters) more characters not shown"
         }
 
         /// The start of a long text, or nil when the whole of it is short enough to show at once.

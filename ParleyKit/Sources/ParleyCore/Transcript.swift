@@ -521,21 +521,28 @@ public struct Transcript: Sendable, Equatable {
         for block in body["content"]?.array ?? [] where block["type"]?.string == "tool_result" {
             guard let id = block["tool_use_id"]?.string else { continue }
             // A refusal comes back as an error carrying the reason Parley gave.
-            let refused = (block["is_error"]?.bool ?? false)
-                && Self.text(of: block["content"]).contains(Outgoing.refusalMarker)
-            settleRequest(toolUseId: id, refused: refused)
+            let failed = block["is_error"]?.bool ?? false
+            let refused = failed && Self.text(of: block["content"]).contains(Outgoing.refusalMarker)
+            settleRequest(toolUseId: id, refused: refused, failed: failed)
         }
     }
 
     /// A tool ran or was refused, which settles the request about it whatever it shows: it may
     /// have been answered from another connection, or twice.
-    private mutating func settleRequest(toolUseId: String, refused: Bool) {
+    private mutating func settleRequest(toolUseId: String, refused: Bool, failed: Bool) {
         guard let requestId = requestsByToolUse[toolUseId], let position = positions[requestId] else { return }
         unsettled.remove(requestId)
-        allowedEarlier.remove(requestId)
+        let wasAllowed = allowedEarlier.remove(requestId) != nil
         switch items[position].kind {
-        case .permission(var request) where refused ? request.state != .denied : [.pending, .denied].contains(request.state):
-            request.state = refused ? .denied : .allowed
+        case .permission(var request):
+            if refused {
+                request.state = .denied
+            } else if wasAllowed, [.pending, .denied].contains(request.state) {
+                request.state = .allowed
+            } else if request.state == .pending {
+                // A failure here may be a turn stopped before anyone answered.
+                request.state = failed ? .cancelled : .allowed
+            }
             items[position].kind = .permission(request)
         case .question(var request) where request.state == .pending:
             request.state = refused ? .declined : .answered([:])

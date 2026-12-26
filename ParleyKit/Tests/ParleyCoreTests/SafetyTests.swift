@@ -64,10 +64,12 @@ import Testing
         let long = try request("Write", ["content": .string((1...50).map(String.init).joined(separator: "\n"))])
         #expect(long.details.first?.preview == (1...40).map(String.init).joined(separator: "\n"))
         #expect(long.details.first?.lineCount == 50)
-        #expect(long.details.first?.hidden == "10 more lines not shown")
+        #expect(long.details.first?.hidden == "10 more lines (30 characters) not shown")
         let wide = try request("Bash", ["command": .string(String(repeating: "x", count: 5000))])
         #expect(wide.details.first?.preview?.count == 3000)
         #expect(wide.details.first?.hidden?.hasSuffix(" more characters not shown") == true)
+        let both = try request("Write", ["content": .string(String(repeating: "x", count: 5000) + "\nshort")])
+        #expect(both.details.first?.hidden == "1 more line (2006 characters) not shown")
         #expect(try request("Bash", ["command": "ls"]).details.first?.preview == nil)
         #expect(try request("Bash", ["command": "ls"]).details.first?.hidden == nil)
     }
@@ -166,10 +168,36 @@ import Testing
     @Test func whatClaudeCodeDidDecidesTheOutcomeShown() {
         var transcript = asked()
         transcript.resolvePermission(requestId: "p1", state: .allowed)
+        transcript.allowedEarlier = ["p1"]
         transcript.reopenUnsettledRequests()
         transcript.resolvePermission(requestId: "p1", state: .denied)
         // The first answer had arrived after all, so the command ran.
         transcript.apply(["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": "t1", "content": "x"]]]])
+        #expect(state(transcript) == .allowed)
+    }
+
+    /// Stopping a turn ends its tool calls with an error that isn't Parley's refusal.
+    private let interrupted: JSON = ["type": "user", "message": ["role": "user", "content": [
+        ["type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "Interrupted"],
+    ]]]
+
+    @Test func aDeniedRequestThatIsInterruptedStaysDenied() {
+        var transcript = asked()
+        transcript.resolvePermission(requestId: "p1", state: .denied)
+        transcript.apply(interrupted)
+        #expect(state(transcript) == .denied)
+    }
+
+    @Test func aRequestInterruptedBeforeItWasAnsweredWasNotAllowed() {
+        var transcript = asked()
+        transcript.apply(interrupted)
+        #expect(state(transcript) == .cancelled)
+    }
+
+    @Test func anAllowedCommandThatFailsWasStillAllowed() {
+        var transcript = asked()
+        transcript.allowedEarlier = ["p1"]
+        transcript.apply(interrupted)
         #expect(state(transcript) == .allowed)
     }
 
