@@ -22,6 +22,17 @@ public enum Outgoing {
         controlRequest(requestId: requestId, ["subtype": "interrupt"])
     }
 
+    /// An id for a request to change the permission mode. It carries the mode, so whatever reads
+    /// the answer knows what was confirmed, even on another connection. Ids are never reused.
+    public static func permissionModeRequestId(_ mode: String) -> String {
+        "mode/\(mode)/\(UUID().uuidString.lowercased())"
+    }
+
+    static func permissionMode(inRequestId id: String) -> String? {
+        let parts = id.split(separator: "/")
+        return parts.count == 3 && parts[0] == "mode" ? String(parts[1]) : nil
+    }
+
     /// Changes the permission mode for the rest of the session.
     public static func setPermissionMode(requestId: String, mode: String) -> JSON {
         controlRequest(requestId: requestId, ["subtype": "set_permission_mode", "mode": .string(mode)])

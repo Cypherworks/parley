@@ -130,6 +130,8 @@ public struct SlashCommand: Sendable, Equatable, Identifiable {
 public enum TranscriptEffect: Sendable, Equatable {
     /// Claude Code started or resumed a session with this id.
     case sessionStarted(String)
+    /// Claude Code confirmed a new permission mode.
+    case permissionModeChanged(String, requestId: String)
     /// Claude Code sent a control request Parley doesn't handle; answer it with an error.
     case unsupportedControlRequest(String)
 }
@@ -159,6 +161,11 @@ public struct Transcript: Sendable, Equatable {
     private var unechoed: [String] = []
     /// Tool call id → the permission or question item that asked about it.
     private var requestsByToolUse: [String: String] = [:]
+    /// Requests answered here that Claude Code hasn't been seen to act on.
+    private var unsettled: Set<String> = []
+    /// Requests the person has allowed, until Claude Code shows what it did. One that is asked
+    /// about again may already be under way, whatever the second answer is.
+    public var allowedEarlier: Set<String> = []
 
     public init() {}
 
@@ -181,6 +188,8 @@ public struct Transcript: Sendable, Equatable {
     }
 
     private mutating func cancelPending() {
+        unsettled = []
+        allowedEarlier.subtract(positions.keys)  // Those still to be read again are kept.
         for index in items.indices {
             switch items[index].kind {
             case .permission(var request) where request.state == .pending:
@@ -197,21 +206,40 @@ public struct Transcript: Sendable, Equatable {
     }
 
     public mutating func resolvePermission(requestId: String, state: PermissionRequest.State) {
-        guard let index = positions[requestId], case .permission(var request) = items[index].kind else { return }
+        guard let index = positions[requestId], case .permission(var request) = items[index].kind, request.state == .pending
+        else { return }
         request.state = state
+        unsettled.insert(requestId)
         items[index].kind = .permission(request)
         revision += 1
     }
 
     public mutating func resolveQuestion(requestId: String, state: QuestionRequest.State) {
-        guard let index = positions[requestId], case .question(var request) = items[index].kind else { return }
+        guard let index = positions[requestId], case .question(var request) = items[index].kind, request.state == .pending
+        else { return }
         request.state = state
+        unsettled.insert(requestId)
         items[index].kind = .question(request)
         revision += 1
     }
 
-    public mutating func setPermissionMode(_ mode: String) {
-        permissionMode = mode
+    /// Asks again about requests that were answered but that Claude Code hasn't acted on. A
+    /// connection that dropped may have lost the answer after it was sent.
+    public mutating func reopenUnsettledRequests() {
+        for requestId in unsettled {
+            guard let index = positions[requestId] else { continue }
+            switch items[index].kind {
+            case .permission(var request):
+                request.state = .pending
+                items[index].kind = .permission(request)
+            case .question(var request):
+                request.state = .pending
+                items[index].kind = .question(request)
+            default:
+                break
+            }
+        }
+        unsettled = []
         revision += 1
     }
 
@@ -227,13 +255,15 @@ public struct Transcript: Sendable, Equatable {
         case "assistant":
             if isTopLevel(message), let body = message["message"] { applyAssistant(body) }
         case "user":
-            if isTopLevel(message), let body = message["message"] { applyUser(body) }
+            if let body = message["message"] {
+                if isTopLevel(message) { applyUser(body) } else { settleRequests(answeredBy: body) }
+            }
         case "result":
             applyResult(message)
         case "control_request":
             return applyControlRequest(message)
         case "control_response":
-            applyControlResponse(message)
+            return applyControlResponse(message)
         case "control_cancel_request":
             if let requestId = message["request_id"]?.string { cancel(requestId: requestId) }
         case "rate_limit_event":
@@ -368,13 +398,8 @@ public struct Transcript: Sendable, Equatable {
     }
 
     private mutating func applyToolResults(_ body: JSON) {
+        settleRequests(answeredBy: body)
         for block in body["content"]?.array ?? [] where block["type"]?.string == "tool_result" {
-            if let id = block["tool_use_id"]?.string {
-                // A refusal comes back as an error carrying the reason Parley gave.
-                let refused = (block["is_error"]?.bool ?? false)
-                    && Self.text(of: block["content"]).contains(Outgoing.refusalMarker)
-                settleRequest(toolUseId: id, refused: refused)
-            }
             guard let id = block["tool_use_id"]?.string,
                 let position = positions[id],
                 case .tool(var call) = items[position].kind
@@ -454,8 +479,16 @@ public struct Transcript: Sendable, Equatable {
         return []
     }
 
-    private mutating func applyControlResponse(_ message: JSON) {
-        guard let response = message["response"], response["subtype"]?.string == "success" else { return }
+    private mutating func applyControlResponse(_ message: JSON) -> [TranscriptEffect] {
+        guard let response = message["response"] else { return [] }
+        guard response["subtype"]?.string == "success" else {
+            notice("Claude Code refused a request: \(response["error"]?.string ?? "no reason given")", isError: true)
+            return []
+        }
+        if let id = response["request_id"]?.string, let mode = Outgoing.permissionMode(inRequestId: id) {
+            permissionMode = mode
+            return [.permissionModeChanged(mode, requestId: id)]
+        }
         if let commands = response["response"]?["commands"]?.array {
             slashCommands = commands.compactMap { command in
                 guard let name = command["name"]?.string else { return nil }
@@ -466,9 +499,11 @@ public struct Transcript: Sendable, Equatable {
                 )
             }
         }
+        return []
     }
 
     private mutating func cancel(requestId: String) {
+        unsettled.remove(requestId)
         guard let position = positions[requestId] else { return }
         switch items[position].kind {
         case .permission(var request) where request.state == .pending:
@@ -482,13 +517,32 @@ public struct Transcript: Sendable, Equatable {
         }
     }
 
-    /// A tool ran or was refused: a request about it that still looks pending was answered,
-    /// from another connection or before this transcript began.
-    private mutating func settleRequest(toolUseId: String, refused: Bool) {
+    private mutating func settleRequests(answeredBy body: JSON) {
+        for block in body["content"]?.array ?? [] where block["type"]?.string == "tool_result" {
+            guard let id = block["tool_use_id"]?.string else { continue }
+            // A refusal comes back as an error carrying the reason Parley gave.
+            let failed = block["is_error"]?.bool ?? false
+            let refused = failed && Self.text(of: block["content"]).contains(Outgoing.refusalMarker)
+            settleRequest(toolUseId: id, refused: refused, failed: failed)
+        }
+    }
+
+    /// A tool ran or was refused, which settles the request about it whatever it shows: it may
+    /// have been answered from another connection, or twice.
+    private mutating func settleRequest(toolUseId: String, refused: Bool, failed: Bool) {
         guard let requestId = requestsByToolUse[toolUseId], let position = positions[requestId] else { return }
+        unsettled.remove(requestId)
+        let wasAllowed = allowedEarlier.remove(requestId) != nil
         switch items[position].kind {
-        case .permission(var request) where request.state == .pending:
-            request.state = refused ? .denied : .allowed
+        case .permission(var request):
+            if refused {
+                request.state = .denied
+            } else if wasAllowed || !failed, [.pending, .denied].contains(request.state) {
+                request.state = .allowed
+            } else if request.state == .pending {
+                // It may have been stopped before anyone answered, or allowed elsewhere and failed.
+                request.state = .cancelled
+            }
             items[position].kind = .permission(request)
         case .question(var request) where request.state == .pending:
             request.state = refused ? .declined : .answered([:])

@@ -16,7 +16,9 @@ struct TranscriptItemView: View {
         case .tool(let call):
             ToolCallView(call: call)
         case .permission(let request):
-            PermissionCard(request: request, session: session)
+            PermissionCard(
+                request: request, session: session,
+                wasAllowedEarlier: session.transcript.allowedEarlier.contains(request.requestId))
         case .question(let request):
             QuestionCard(request: request, session: session)
         case .notice(let text, let isError):
@@ -140,7 +142,7 @@ private struct ToolCallView: View {
         .background(.fill.quaternary, in: .rect(cornerRadius: 16))
         .contextMenu {
             if let command {
-                Button("Copy Command", systemImage: "doc.on.doc") { UIPasteboard.general.string = command }
+                Button("Copy Command", systemImage: "doc.on.doc") { UIPasteboard.general.string = ShellPaste.clean(command) }
                 if let runInShell {
                     Button("Run in Shell", systemImage: "apple.terminal") { runInShell(command) }
                 }
@@ -177,22 +179,26 @@ private struct ToolCallView: View {
 private struct PermissionCard: View {
     let request: PermissionRequest
     let session: ChatSession
+    let wasAllowedEarlier: Bool
     @Environment(\.runInShell) private var runInShell
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label(title, systemImage: "hand.raised.fill")
                 .font(.subheadline.weight(.semibold))
-            if !request.summary.isEmpty {
-                Text(request.summary)
-                    .font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
+            ForEach(Array(request.details.enumerated()), id: \.offset) { _, detail in
+                PermissionDetailView(detail: detail)
             }
-            if let description = request.description, description != request.summary {
-                Text(description).font(.footnote).foregroundStyle(.secondary)
+            if let description = request.description, description != request.input["description"]?.string {
+                Text(PermissionRequest.visible(description)).font(.footnote).foregroundStyle(.secondary)
             }
             if request.toolName == "ExitPlanMode", let plan = request.input["plan"]?.string {
-                MarkdownText(text: plan)
+                MarkdownText(text: PermissionRequest.visible(plan))
+                // Formatting hides some of it, such as where a link goes.
+                DisclosureGroup("Plan as Written") {
+                    PermissionDetailView(detail: .init(label: "plan", text: PermissionRequest.visible(plan), kind: .plain))
+                }
+                .font(.footnote)
             }
             if request.toolName == "Bash", request.state == .pending, let command = request.input["command"]?.string,
                 let runInShell
@@ -200,13 +206,19 @@ private struct PermissionCard: View {
                 Button("Run It Myself in Shell", systemImage: "apple.terminal") { runInShell(command) }
                     .font(.footnote)
             }
+            // Claude Code goes by the first answer.
+            if wasAllowedEarlier, [.pending, .denied].contains(request.state) {
+                Label("You allowed this before, so Claude may already be running it. Denying won't stop it; Stop does.",
+                    systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote.weight(.semibold))
+            }
             switch request.state {
             case .pending:
                 ParleyGlassGroup(spacing: 8) {
                     HStack(spacing: 8) {
                         Button("Deny", role: .destructive) { Task { await session.deny(request) } }
                             .buttonStyle(.parleyGlass)
-                        if !request.suggestedRules.isEmpty {
+                        if !request.ruleDescriptions.isEmpty {
                             Button("Always Allow") { Task { await session.allow(request, always: true) } }
                                 .buttonStyle(.parleyGlass)
                         }
@@ -215,6 +227,12 @@ private struct PermissionCard: View {
                     }
                 }
                 .disabled(session.phase != .connected)
+                if !request.ruleDescriptions.isEmpty {
+                    Text("Always Allow also adds:\n" + request.ruleDescriptions.joined(separator: "\n"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             case .allowed:
                 outcome("Allowed", "checkmark")
             case .allowedAlways:
@@ -222,7 +240,7 @@ private struct PermissionCard: View {
             case .denied:
                 outcome("Denied", "xmark")
             case .cancelled:
-                outcome("No longer needed", "minus.circle")
+                outcome("Not answered here", "minus.circle")
             }
         }
         .padding(14)
@@ -231,11 +249,56 @@ private struct PermissionCard: View {
     }
 
     private var title: String {
-        request.toolName == "ExitPlanMode" ? "Claude has a plan" : "Claude wants to use \(request.displayName)"
+        if request.toolName == "ExitPlanMode" { return "Claude has a plan" }
+        let name = request.displayName == request.toolName ? request.toolName : "\(request.displayName) (\(request.toolName))"
+        return "Claude wants to use \(PermissionRequest.visible(name))"
     }
 
     private func outcome(_ text: String, _ symbol: String) -> some View {
         Label(text, systemImage: symbol).font(.footnote).foregroundStyle(.secondary)
+    }
+}
+
+/// One part of what the tool would be given: what an edit takes out in red, what it puts in in green.
+private struct PermissionDetailView: View {
+    let detail: PermissionRequest.Detail
+    @State private var showsAll = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(detail.label).font(.caption).foregroundStyle(.secondary)
+            Text(showsAll ? detail.text : detail.preview ?? detail.text)
+                .font(.system(.callout, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(background, in: .rect(cornerRadius: 8))
+            if let hidden = detail.hidden, !showsAll {
+                HStack {
+                    Label(hidden, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    Button("Show All") { showsAll = true }
+                }
+                .font(.footnote.weight(.semibold))
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private var background: AnyShapeStyle {
+        switch detail.kind {
+        case .plain: AnyShapeStyle(.fill.quaternary)
+        case .removed: AnyShapeStyle(.red.opacity(0.15))
+        case .added: AnyShapeStyle(.green.opacity(0.15))
+        }
+    }
+
+    private var accessibilityLabel: String {
+        switch detail.kind {
+        case .plain: detail.label
+        case .removed: "Removes"
+        case .added: "Adds"
+        }
     }
 }
 
@@ -276,7 +339,7 @@ private struct QuestionCard: View {
             case .declined:
                 Label("Skipped", systemImage: "xmark").font(.footnote).foregroundStyle(.secondary)
             case .cancelled:
-                Label("No longer needed", systemImage: "minus.circle").font(.footnote).foregroundStyle(.secondary)
+                Label("Not answered here", systemImage: "minus.circle").font(.footnote).foregroundStyle(.secondary)
             }
         }
         .padding(14)

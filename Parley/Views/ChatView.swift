@@ -110,8 +110,9 @@ struct ChatView: View {
         }
         .task {
             // Claude Code left running on the server: pick it straight back up.
+            // In a task of its own: leaving the chat mustn't cancel it halfway.
             if session.phase == .idle, session.hasRunOnServer {
-                await session.start(continuing: true)
+                Task { await session.start(continuing: true) }
             }
         }
     }
@@ -125,7 +126,10 @@ struct ChatView: View {
 
     private var permissionModeBinding: Binding<PermissionMode?> {
         Binding(
-            get: { PermissionMode(rawValue: session.transcript.permissionMode ?? session.host.permissionMode ?? "") },
+            get: {
+                let current = session.phase == .connected ? session.transcript.permissionMode : nil
+                return PermissionMode(rawValue: current ?? session.host.permissionMode ?? "")
+            },
             set: { mode in if let mode { Task { await session.setPermissionMode(mode) } } }
         )
     }
