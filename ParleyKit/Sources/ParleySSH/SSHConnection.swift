@@ -16,6 +16,7 @@ public enum SSHError: Error, LocalizedError, Sendable {
     case authenticationFailed
     case connectionClosed
     case commandRefused
+    case timedOut
 
     public var errorDescription: String? {
         switch self {
@@ -27,6 +28,8 @@ public enum SSHError: Error, LocalizedError, Sendable {
             return "The connection closed."
         case .commandRefused:
             return "The server refused to run the command."
+        case .timedOut:
+            return "The server stopped answering while Parley was signing in."
         }
     }
 }
@@ -54,7 +57,14 @@ public final class SSHConnection: @unchecked Sendable {
         let userAuth = UserAuthenticationDelegate(username: username, methods: authentication) {
             authenticated.fail(SSHError.authenticationFailed)
         }
-        let serverAuth = HostKeyDelegate(validate: validateHostKey)
+        // The connect timeout ends with the TCP connection; this covers signing in.
+        let deadline = SignInDeadline { authenticated.fail(SSHError.timedOut) }
+        defer { deadline.stop() }
+        let serverAuth = HostKeyDelegate { line in
+            deadline.stop()  // However long the person takes to check the key.
+            defer { deadline.start() }
+            return await validateHostKey(line)
+        }
 
         let bootstrap = ClientBootstrap(group: group)
             .connectTimeout(.seconds(15))
@@ -81,6 +91,7 @@ public final class SSHConnection: @unchecked Sendable {
             authenticated.fail(error)
             throw error
         }
+        deadline.start()
         do {
             try await authenticated.future.get()
         } catch {
@@ -226,6 +237,31 @@ private final class OnceResult: Sendable {
         promise.withLockedValue { value in
             defer { value = nil }
             return value
+        }
+    }
+}
+
+/// Runs an action unless stopped within 15 seconds.
+private final class SignInDeadline: Sendable {
+    private let action: @Sendable () -> Void
+    private let timer = NIOLockedValueBox<Task<Void, Never>?>(nil)
+
+    init(action: @escaping @Sendable () -> Void) { self.action = action }
+
+    func start() {
+        let action = self.action
+        replaceTimer(with: Task {
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            action()
+        })
+    }
+
+    func stop() { replaceTimer(with: nil) }
+
+    private func replaceTimer(with new: Task<Void, Never>?) {
+        timer.withLockedValue { timer in
+            timer?.cancel()
+            timer = new
         }
     }
 }

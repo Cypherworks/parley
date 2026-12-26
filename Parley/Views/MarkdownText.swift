@@ -1,3 +1,4 @@
+import ParleyCore
 import SwiftUI
 
 /// Claude's Markdown: paragraphs with inline styling, headings, and fenced code blocks that
@@ -27,7 +28,7 @@ struct MarkdownText: View {
                     }
                     .background(.fill.quaternary, in: .rect(cornerRadius: 12))
                     .contextMenu {
-                        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = code }
+                        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = ShellPaste.clean(code) }
                         if let runInShell {
                             Button("Run in Shell", systemImage: "apple.terminal") { runInShell(code) }
                         }

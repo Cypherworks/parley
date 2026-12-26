@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import ParleyCore
 import ParleySSH
 import SwiftTerm
 import UIKit
@@ -85,8 +86,12 @@ final class ShellSession {
             self.connection = connection
             self.channel = channel
             phase = .connected
-            for text in queued { paste(text) }
-            queued = []
+            // The prompt usually turns bracketed paste on. If it hasn't soon, it isn't going to.
+            Task {
+                try? await Task.sleep(for: .seconds(5))
+                guard generation == self.generation else { return }
+                pasteQueued()
+            }
             Task { await self.read(channel.stdout, generation: generation) }
             Task { await self.read(channel.stderr, generation: generation) }
         } catch {
@@ -99,6 +104,7 @@ final class ShellSession {
         for await chunk in stream {
             guard generation == self.generation else { return }
             view.feed(byteArray: ArraySlice(chunk))
+            if view.getTerminal().bracketedPasteMode { pasteQueued() }
         }
         guard generation == self.generation, phase == .connected else { return }
         phase = .ended(nil)
@@ -109,25 +115,27 @@ final class ShellSession {
     /// Puts a command at the prompt without running it, so it can be checked and edited first.
     /// Several lines go in as one paste where the shell supports that, so none run early.
     func insert(_ command: String) {
-        let text = command.trimmingCharacters(in: .newlines)
-        guard !text.isEmpty else { return }
         if phase == .connected {
-            paste(text)
+            paste(command)
         } else {
-            queued.append(text)
+            queued.append(command)
             startIfNeeded()
         }
     }
 
-    /// Types text at the prompt as a paste. Shells that support bracketed paste (zsh and bash
-    /// do) wait for Return even if it has several lines; for any other, only the first line goes
-    /// in, so nothing runs before it has been looked at.
-    private func paste(_ text: String) {
-        if view.getTerminal().bracketedPasteMode {
-            send(ArraySlice(Array("\u{1B}[200~".utf8) + Array(text.utf8) + Array("\u{1B}[201~".utf8)))
+    private func pasteQueued() {
+        let waiting = queued
+        queued = []
+        for command in waiting { paste(command) }
+    }
+
+    /// Types a command at the prompt as a paste, or says why it can't, so nothing runs before it
+    /// has been looked at.
+    private func paste(_ command: String) {
+        if let bytes = ShellPaste.bytes(for: command, bracketed: view.getTerminal().bracketedPasteMode) {
+            send(ArraySlice(bytes))
         } else {
-            let line = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-            send(ArraySlice(Array(line.utf8)))
+            view.feed(text: "\r\n\u{1B}[2m[Not pasted: this prompt would run the command's lines straight away.]\u{1B}[0m\r\n")
         }
     }
 
@@ -189,10 +197,8 @@ final class ShellSession {
             UIApplication.shared.open(url)
         }
 
-        func clipboardCopy(source: TerminalView, content: Data) {
-            if let text = String(data: content, encoding: .utf8) {
-                UIPasteboard.general.string = text
-            }
-        }
+        /// Output asking to set the clipboard (OSC 52). Refused: anything printed in the terminal
+        /// could replace what you copied. Copying a selection doesn't come through here.
+        func clipboardCopy(source: TerminalView, content: Data) {}
     }
 }

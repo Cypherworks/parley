@@ -2,6 +2,12 @@ import Foundation
 import Testing
 @testable import ParleyCore
 
+/// A path in the temporary folder. `FileManager.temporaryDirectory` ignores TMPDIR, which a
+/// sandboxed test run needs.
+func scratch(_ name: String) -> URL {
+    URL(fileURLWithPath: ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()).appendingPathComponent(name)
+}
+
 @Suite struct TranscriptTests {
     private func load(_ name: String) throws -> [JSON] {
         let url = try #require(Bundle.module.url(forResource: name, withExtension: "jsonl", subdirectory: "Fixtures"))
@@ -181,15 +187,20 @@ import Testing
         Issue.record("timed out")
     }
 
-    @Test func claudeOutlivesTheConnectionsThatTalkToIt() throws {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: home) }
-        // Stands in for claude: echoes each line, and exits with status 3 on "quit".
+    /// Stands in for claude: echoes each line, and exits with status 3 on "quit".
+    private func fakeClaude(in home: URL) throws -> URL {
         let fake = home.appendingPathComponent("fake-claude")
         try "#!/bin/sh\nwhile read l; do echo \"$l\"; [ \"$l\" = quit ] && exit 3; done\n"
-            .write(to: fake, atomically: true, encoding: .utf8)
+            .write(to: fake, atomically: false, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        return fake
+    }
+
+    @Test func claudeOutlivesTheConnectionsThatTalkToIt() throws {
+        let home = scratch(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let fake = try fakeClaude(in: home)
 
         let run = DetachedRun.new()
         let claude = ClaudeCommand(directory: "~", executable: fake.path)
@@ -206,6 +217,119 @@ import Testing
         #expect(try sh(run.readCommand(from: 4), home: home) == "two\nquit\n{\"type\":\"parley_exit\",\"status\":3}\n")
         _ = try sh(run.stopCommand, home: home)
         #expect(try sh(run.statusCommand, home: home) == "missing\n")
+    }
+
+    /// A run folder naming `pid` as its Claude Code, from the start of the server `boot` names.
+    private func leftoverRun(home: URL, pid: Int32, boot: String) throws -> DetachedRun {
+        let run = DetachedRun.new()
+        let folder = home.appendingPathComponent(".parley/runs/\(run.id)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "\(pid)\n".write(to: folder.appendingPathComponent("pid"), atomically: false, encoding: .utf8)
+        try "\(boot)\n".write(to: folder.appendingPathComponent("boot"), atomically: false, encoding: .utf8)
+        try "one\n".write(to: folder.appendingPathComponent("out"), atomically: false, encoding: .utf8)
+        return run
+    }
+
+    @Test func aProcessThatReusedThePidAfterARestartIsNotClaude() throws {
+        let home = scratch(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let bystander = Process()
+        bystander.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        bystander.arguments = ["30"]
+        try bystander.run()
+        defer { bystander.terminate() }
+
+        let run = try leftoverRun(home: home, pid: bystander.processIdentifier, boot: "an-earlier-boot")
+        #expect(try sh(run.statusCommand, home: home) == "exited\n")
+        #expect(try sh(run.readCommand(from: 0), home: home) == "one\n")
+        _ = try sh(run.stopCommand, home: home)
+        #expect(try sh(run.statusCommand, home: home) == "missing\n")
+        Thread.sleep(forTimeInterval: 0.2)
+        #expect(bystander.isRunning)
+    }
+
+    @Test func aProcessFromThisStartOfTheServerIsClaudeAndStopEndsIt() throws {
+        let home = scratch(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let claude = Process()
+        claude.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        claude.arguments = ["30"]
+        try claude.run()
+        defer { claude.terminate() }
+
+        let boot = try sh("cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid", home: home)
+        let run = try leftoverRun(home: home, pid: claude.processIdentifier, boot: boot.trimmingCharacters(in: .newlines))
+        #expect(try sh(run.statusCommand, home: home) == "running\n")
+        #expect(try sh(run.stopCommand, home: home) == "stopped\n")
+        try waitFor { !claude.isRunning }
+    }
+
+    @Test func stoppingARunThisServerNeverHadSaysSo() throws {
+        let home = scratch(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        #expect(try sh(DetachedRun.new().stopCommand, home: home) == "missing\n")
+    }
+
+    @Test func startingClearsAwayEndedRunsOnly() throws {
+        let home = scratch(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        func folder(_ run: DetachedRun) -> URL { home.appendingPathComponent(".parley/runs/\(run.id)") }
+
+        let fromBeforeARestart = try leftoverRun(home: home, pid: getpid(), boot: "an-earlier-boot")
+        let finished = try leftoverRun(home: home, pid: 1, boot: "x")
+        try FileManager.default.removeItem(at: folder(finished).appendingPathComponent("pid"))
+        try "{\"type\":\"parley_exit\",\"status\":0}\n".write(to: folder(finished).appendingPathComponent("out"), atomically: false, encoding: .utf8)
+        // Another device's run, made a moment ago, whose Claude Code hasn't been given a pid yet.
+        let starting = try leftoverRun(home: home, pid: 1, boot: "x")
+        try FileManager.default.removeItem(at: folder(starting).appendingPathComponent("pid"))
+        try "".write(to: folder(starting).appendingPathComponent("out"), atomically: false, encoding: .utf8)
+
+        let new = DetachedRun.new()
+        #expect(try sh(new.startCommand(ClaudeCommand(directory: "~", executable: "/usr/bin/true")), home: home) == "started\n")
+        let left = Set(try FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent(".parley/runs").path))
+        #expect(left.contains(starting.id) && left.contains(new.id))
+        #expect(!left.contains(finished.id) && !left.contains(fromBeforeARestart.id))
+    }
+
+    @Test func aReplyIsReadPastWhatTheLoginShellPrints() {
+        #expect(DetachedRun.reply(in: "Welcome back!\n\nrunning\n") == "running")
+        #expect(DetachedRun.reply(in: "") == "")
+    }
+
+    @Test func aClaudeThatWillNotStopIsReportedAndKeepsItsRun() throws {
+        let home = scratch(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let stubborn = Process()
+        stubborn.executableURL = URL(fileURLWithPath: "/bin/sh")
+        stubborn.arguments = ["-c", "trap '' TERM; echo ready; exec /bin/sleep 30"]
+        let ready = Pipe()
+        stubborn.standardOutput = ready
+        try stubborn.run()
+        defer { kill(stubborn.processIdentifier, SIGKILL) }
+        _ = ready.fileHandleForReading.readData(ofLength: 6)
+
+        let boot = try sh("cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid", home: home)
+        let run = try leftoverRun(home: home, pid: stubborn.processIdentifier, boot: boot.trimmingCharacters(in: .newlines))
+        #expect(try sh(run.stopCommand, home: home) == "running\n")
+        #expect(try sh(run.statusCommand, home: home) == "running\n")
+    }
+
+    @Test func stoppingARunEndsItsClaude() throws {
+        let home = scratch(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let run = DetachedRun.new()
+        #expect(try sh(run.startCommand(ClaudeCommand(directory: "~", executable: try fakeClaude(in: home).path)), home: home) == "started\n")
+        let pidFile = home.appendingPathComponent(".parley/runs/\(run.id)/pid")
+        try waitFor { try sh(run.statusCommand, home: home) == "running\n" }
+        let pid = try #require(Int32(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(try sh(run.stopCommand, home: home) == "stopped\n")
+        try waitFor { kill(pid, 0) != 0 }
     }
 }
 
@@ -270,8 +394,8 @@ import Testing
     }
 
     private func expectedFingerprint(_ line: String) throws -> String {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("parley-test-key.pub")
-        try line.write(to: file, atomically: true, encoding: .utf8)
+        let file = scratch("parley-test-key.pub")
+        try line.write(to: file, atomically: false, encoding: .utf8)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
         process.arguments = ["-lf", file.path]

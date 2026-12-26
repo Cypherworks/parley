@@ -17,6 +17,9 @@ struct Host: Identifiable, Codable, Hashable, Sendable {
     var lastSessionId: String?
     /// The Claude Code process Parley left running on the server, to reattach to it.
     var runId: String?
+    /// Requests allowed in that process. Its output doesn't show the answers, so a relaunched
+    /// Parley couldn't otherwise tell that one it asks about again may already be under way.
+    var allowedRequests: [String]?
 
     var displayName: String { name.isEmpty ? hostname : name }
 

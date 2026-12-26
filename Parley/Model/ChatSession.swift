@@ -40,10 +40,18 @@ final class ChatSession {
     /// The run the transcript was built from, and how many bytes of its output it has read.
     private var transcriptRun: DetachedRun?
     private var consumed = 0
-    private var requestCounter = 0
     private var lineBuffer = Data()
     /// Bumped whenever connections are replaced, so work for an old one stops.
     private var generation = 0
+    /// Whether a start or stop is talking to the server. They take turns, so neither misses
+    /// what the other left there.
+    private var isChangingRun = false
+    /// Whether the run still has to be asked to start its control protocol.
+    private var needsInitialize = false
+    /// Mode changes asked for here. Output read again from its start confirms older ones too.
+    private var modeRequests: Set<String> = []
+    /// A mode chosen while disconnected, for a Claude Code that's still running.
+    private var modeToSend: PermissionMode?
 
     init(host: Host, store: HostStore, keys: DeviceKeyStore, prompter: HostKeyPrompter) {
         self.host = host
@@ -98,18 +106,21 @@ final class ChatSession {
         generation += 1
         let generation = self.generation
         phase = .connecting
+        // An earlier start may already have sent its command; let it finish so its run is known.
+        while isChangingRun {
+            do {
+                try await Task.sleep(for: .milliseconds(50))
+            } catch {
+                if generation == self.generation { phase = .ended(nil) }
+                return
+            }
+        }
+        guard generation == self.generation else { return }
+        isChangingRun = true
+        defer { isChangingRun = false }
 
         do {
-            let key = try keys.deviceKey()
-            let host = self.host
-            let prompter = self.prompter
-            let connection = try await SSHConnection.connect(
-                host: host.hostname,
-                port: host.port,
-                username: host.username,
-                authentication: [.privateKey(key.privateKey)],
-                validateHostKey: { line in await prompter.validate(line, for: host) }
-            )
+            let connection = try await connect()
             guard generation == self.generation else {
                 await connection.close()
                 return
@@ -117,7 +128,8 @@ final class ChatSession {
             self.connection = connection
 
             if !continuing {
-                if let old = run { _ = try? await connection.run(old.stopCommand) }
+                if let old = run { try await stop(old, over: connection) }
+                guard generation == self.generation else { return }
                 setRun(nil)
                 transcript = Transcript()
                 transcriptRun = nil
@@ -125,20 +137,30 @@ final class ChatSession {
 
             var resumed = false
             if continuing, let run {
-                switch try await connection.run(run.statusCommand).stdout.trimmingCharacters(in: .whitespacesAndNewlines) {
+                let status = try await connection.run(run.statusCommand).stdout
+                guard generation == self.generation else { return }
+                switch DetachedRun.reply(in: status) {
                 case "running":
                     try await attach(run, connection: connection, generation: generation)
+                    try await greet(generation: generation)
                     return
                 case "exited":
                     // It finished while we were away: show what it said, then carry on in a new process.
                     if transcriptRun != run { startTranscript(for: run) }
                     let rest = try await connection.run(run.readCommand(from: consumed))
+                    guard generation == self.generation else { return }
                     await apply(Data(rest.stdout.utf8), generation: generation, live: false)
                     _ = try? await connection.run(run.stopCommand)
+                    guard generation == self.generation else { return }
                     resumed = true
-                default:
+                case "missing":
                     break
+                default:
+                    // No answer isn't the same as no run: starting another would split the conversation.
+                    throw SSHError.connectionClosed
                 }
+                // A restarted server leaves no exit line, so what was pending is ended here.
+                transcript.processEnded()
                 setRun(nil)
             }
 
@@ -150,18 +172,24 @@ final class ChatSession {
                 resumeSessionId: sessionId,
                 permissionMode: host.permissionMode
             )
-            let started = try await connection.run(run.startCommand(command))
-            guard started.stdout.contains("started") else {
-                throw StartError(detail: (started.stderr + started.stdout).trimmingCharacters(in: .whitespacesAndNewlines))
-            }
+            // Kept before it's sent: if the answer is lost, there's still something to stop.
             setRun(run)
+            modeToSend = nil
+            needsInitialize = true
             let hadTranscript = !transcript.items.isEmpty
             startTranscript(for: run, keepingItems: true)
+            let started = try await connection.run(run.startCommand(command))
+            guard generation == self.generation else { return }
+            guard started.stdout.contains("started") else {
+                if let status = started.status, status != 0 { setRun(nil) }
+                throw StartError(detail: (started.stderr + started.stdout).trimmingCharacters(in: .whitespacesAndNewlines))
+            }
             try await attach(run, connection: connection, generation: generation)
+            guard generation == self.generation else { return }
             if sessionId != nil, !hadTranscript, !resumed {
                 transcript.notice("Continuing your last conversation. Earlier messages aren't shown here.")
             }
-            try await send(Outgoing.initialize(requestId: nextRequestId(prefix: "init")))
+            try await greet(generation: generation)
         } catch {
             guard generation == self.generation else { return }
             closeConnection()
@@ -171,10 +199,35 @@ final class ChatSession {
         }
     }
 
+    /// Sends what a run is still owed once there's a connection to it.
+    private func greet(generation: Int) async throws {
+        guard generation == self.generation else { return }
+        if needsInitialize {
+            try await send(Outgoing.initialize(requestId: nextRequestId(prefix: "init")))
+            needsInitialize = false
+        }
+        guard generation == self.generation, let mode = modeToSend else { return }
+        await setPermissionMode(mode)
+    }
+
+    private func connect() async throws -> SSHConnection {
+        let key = try keys.deviceKey()
+        let host = self.host
+        let prompter = self.prompter
+        return try await SSHConnection.connect(
+            host: host.hostname,
+            port: host.port,
+            username: host.username,
+            authentication: [.privateKey(key.privateKey)],
+            validateHostKey: { line in await prompter.validate(line, for: host) }
+        )
+    }
+
     /// Opens the channels to a running Claude Code and follows its output from where the
     /// transcript left off, or from the beginning for a transcript that hasn't seen this run.
     private func attach(_ run: DetachedRun, connection: SSHConnection, generation: Int) async throws {
         if transcriptRun != run { startTranscript(for: run) }
+        transcript.reopenUnsettledRequests()
         let output = try await connection.exec(run.followCommand(from: consumed))
         let input = try await connection.exec(run.inputCommand)
         guard generation == self.generation else {
@@ -197,12 +250,64 @@ final class ChatSession {
 
     /// Stops Claude Code on the server.
     func endSession() async {
-        let connection = self.connection, run = self.run
-        if let connection, let run { _ = try? await connection.run(run.stopCommand) }
-        closeConnection()
+        do {
+            try await stopOnServer()
+        } catch StopError.unknownRun {
+            // Nothing of it is left on the server.
+        } catch {
+            guard case .ended = phase else { return }
+            let reason = "Claude Code may still be running on the server: \(Self.describe(error))"
+            transcript.notice(reason, isError: true)
+            phase = .ended(reason)
+            return
+        }
+        // Someone may have asked to reconnect meanwhile.
+        guard case .ended = phase else { return }
         setRun(nil)
         transcript.processEnded()
         phase = .ended(nil)
+    }
+
+    /// Stops Claude Code on the server. Throws unless the server says it has stopped. It uses a
+    /// connection of its own, so neither a start under way nor Claude Code's exit gets in its way.
+    func stopOnServer() async throws {
+        closeConnection()
+        phase = .ended(nil)
+        while isChangingRun { try await Task.sleep(for: .milliseconds(50)) }
+        isChangingRun = true
+        defer { isChangingRun = false }
+        guard let run else { return }
+        let connection = try await connect()
+        do {
+            if try await stop(run, over: connection) == false { throw StopError.unknownRun }
+            setRun(nil)
+        } catch {
+            await connection.close()
+            throw error
+        }
+        await connection.close()
+    }
+
+    /// Whether the server had the run to stop.
+    @discardableResult
+    private func stop(_ run: DetachedRun, over connection: SSHConnection) async throws -> Bool {
+        switch DetachedRun.reply(in: try await connection.run(run.stopCommand).stdout) {
+        case "stopped": return true
+        case "missing": return false
+        default: throw StopError.stillRunning
+        }
+    }
+
+    enum StopError: LocalizedError {
+        case stillRunning
+        case unknownRun
+
+        var errorDescription: String? {
+            switch self {
+            case .stillRunning: "Claude Code didn't stop when asked."
+            case .unknownRun: "This server doesn't have the conversation Parley started."
+            }
+        }
     }
 
     /// After the app comes back from the background: reconnect if the connection dropped.
@@ -227,13 +332,18 @@ final class ChatSession {
 
     private func setRun(_ run: DetachedRun?) {
         self.run = run
-        store.update(host.id) { $0.runId = run?.id }
-        host.runId = run?.id
+        let edit: (inout Host) -> Void = {
+            $0.runId = run?.id
+            $0.allowedRequests = nil
+        }
+        store.update(host.id, edit)
+        edit(&host)
     }
 
     /// Points the transcript at a run's output, from its start.
     private func startTranscript(for run: DetachedRun, keepingItems: Bool = false) {
         if !keepingItems { transcript = Transcript() }
+        transcript.allowedEarlier = Set(host.allowedRequests ?? [])
         transcriptRun = run
         consumed = 0
         lineBuffer = Data()
@@ -265,38 +375,81 @@ final class ChatSession {
     }
 
     func interrupt() async {
-        try? await send(Outgoing.interrupt(requestId: nextRequestId(prefix: "interrupt")))
+        await deliver(Outgoing.interrupt(requestId: nextRequestId(prefix: "interrupt")), failure: "Claude wasn't interrupted")
     }
 
     func allow(_ request: PermissionRequest, always: Bool) async {
         let rules = always ? request.suggestedRules : []
-        try? await send(Outgoing.allow(requestId: request.requestId, input: request.input, rules: rules))
+        // Before sending: a connection that drops now may still have carried the answer.
+        rememberAllowed(request.requestId)
+        guard await deliver(
+            Outgoing.allow(requestId: request.requestId, input: request.input, rules: rules), failure: Self.unanswered)
+        else { return }
         transcript.resolvePermission(requestId: request.requestId, state: always ? .allowedAlways : .allowed)
     }
 
+    private func rememberAllowed(_ requestId: String) {
+        transcript.allowedEarlier.insert(requestId)
+        let edit: (inout Host) -> Void = { $0.allowedRequests = ($0.allowedRequests ?? []) + [requestId] }
+        store.update(host.id, edit)
+        edit(&host)
+    }
+
     func deny(_ request: PermissionRequest) async {
-        try? await send(Outgoing.deny(requestId: request.requestId, message: "The user declined in Parley."))
+        guard await deliver(
+            Outgoing.deny(requestId: request.requestId, message: "The user declined in Parley."), failure: Self.unanswered)
+        else { return }
         transcript.resolvePermission(requestId: request.requestId, state: .denied)
     }
 
     func answer(_ request: QuestionRequest, with answers: [String: String]) async {
         var input = request.input.object ?? [:]
         input["answers"] = .object(answers.mapValues { .string($0) })
-        try? await send(Outgoing.allow(requestId: request.requestId, input: .object(input)))
+        guard await deliver(Outgoing.allow(requestId: request.requestId, input: .object(input)), failure: Self.unanswered)
+        else { return }
         transcript.resolveQuestion(requestId: request.requestId, state: .answered(answers))
     }
 
     func decline(_ request: QuestionRequest) async {
-        try? await send(Outgoing.deny(requestId: request.requestId, message: "The user declined in Parley to answer."))
+        guard await deliver(
+            Outgoing.deny(requestId: request.requestId, message: "The user declined in Parley to answer."),
+            failure: Self.unanswered)
+        else { return }
         transcript.resolveQuestion(requestId: request.requestId, state: .declined)
     }
 
+    /// Asks for another permission mode. While connected it changes only once Claude Code confirms.
     func setPermissionMode(_ mode: PermissionMode) async {
-        store.update(host.id) { $0.permissionMode = mode.rawValue }
-        host.permissionMode = mode.rawValue
-        guard phase == .connected else { return }
-        try? await send(Outgoing.setPermissionMode(requestId: nextRequestId(prefix: "mode"), mode: mode.rawValue))
-        transcript.setPermissionMode(mode.rawValue)
+        guard phase == .connected else {
+            rememberPermissionMode(mode.rawValue)
+            modeToSend = mode
+            modeRequests = []  // A late answer to an earlier choice mustn't undo this one.
+            return
+        }
+        let requestId = Outgoing.permissionModeRequestId(mode.rawValue)
+        modeRequests.insert(requestId)
+        let sent = await deliver(
+            Outgoing.setPermissionMode(requestId: requestId, mode: mode.rawValue), failure: "The permission mode didn't change")
+        if sent { modeToSend = nil }
+    }
+
+    private func rememberPermissionMode(_ mode: String) {
+        store.update(host.id) { $0.permissionMode = mode }
+        host.permissionMode = mode
+    }
+
+    private static let unanswered = "Claude is still waiting for your answer"
+
+    /// Sends a message, or says in the conversation that it wasn't sent.
+    @discardableResult
+    private func deliver(_ message: JSON, failure: String) async -> Bool {
+        do {
+            try await send(message)
+            return true
+        } catch {
+            transcript.notice("\(failure): \(Self.describe(error))", isError: true)
+            return false
+        }
     }
 
     private func send(_ message: JSON) async throws {
@@ -305,8 +458,7 @@ final class ChatSession {
     }
 
     private func nextRequestId(prefix: String) -> String {
-        requestCounter += 1
-        return "\(prefix)-\(requestCounter)"
+        "\(prefix)-\(UUID().uuidString.lowercased())"
     }
 
     // MARK: - Reading
@@ -332,7 +484,7 @@ final class ChatSession {
             consumed += line.count + 1
             guard let message = JSON.parseLine(line) else { continue }
             if message["type"]?.string == DetachedRun.exitType {
-                await processExited(status: message["status"]?.number.map(Int.init), live: live)
+                await processExited(status: message["status"]?.number.map(Int.init), generation: generation, live: live)
                 return
             }
             await handle(message)
@@ -340,7 +492,7 @@ final class ChatSession {
     }
 
     /// Claude Code exited on the server.
-    private func processExited(status: Int?, live: Bool) async {
+    private func processExited(status: Int?, generation: Int, live: Bool) async {
         transcript.processEnded()
         guard live else { return }
         var detail = ""
@@ -348,6 +500,7 @@ final class ChatSession {
             detail = (try? await connection.run(run.errorsCommand).stdout) ?? ""
             _ = try? await connection.run(run.stopCommand)
         }
+        guard generation == self.generation else { return }
         setRun(nil)
         closeConnection()
         let reason = endReason(status: status, detail: detail)
@@ -361,8 +514,12 @@ final class ChatSession {
             case .sessionStarted(let id):
                 store.update(host.id) { $0.lastSessionId = id }
                 host.lastSessionId = id
+            case .permissionModeChanged(let mode, let requestId):
+                if modeRequests.remove(requestId) != nil { rememberPermissionMode(mode) }
             case .unsupportedControlRequest(let requestId):
-                try? await send(Outgoing.controlError(requestId: requestId, message: "Parley doesn't support this request."))
+                await deliver(
+                    Outgoing.controlError(requestId: requestId, message: "Parley doesn't support this request."),
+                    failure: "Claude Code is waiting for something Parley doesn't support")
             }
         }
     }
@@ -406,8 +563,9 @@ final class SessionStore {
 
     func existing(_ id: Host.ID) -> ChatSession? { sessions[id] }
 
+    /// Forgets a server's conversation. Claude Code on the server is left as it is.
     func remove(_ id: Host.ID) async {
-        await sessions[id]?.endSession()
+        await sessions[id]?.disconnect()
         sessions[id]?.shell.close()
         sessions[id] = nil
     }

@@ -9,9 +9,10 @@ Parley is for machines where Claude Code's own remote options aren't available a
 ## What it does
 
 - **A conversation, not a screen of text.** Claude's replies stream in as formatted text. Tool calls show as compact cards you can open to see the command and its output. Scrolling and selecting text work like any other iOS app.
-- **Permission prompts as buttons.** When Claude Code asks to run a command or edit a file, Parley shows **Allow**, **Always Allow** (Claude Code's own suggested rule) and **Deny**. Questions Claude asks you show as choices. No arrow keys needed.
+- **Permission prompts as buttons.** When Claude Code asks to run a command or edit a file, Parley shows the whole command or change, with **Allow**, **Always Allow** (listing the rules Claude Code would add) and **Deny**. Questions Claude asks you show as choices. No arrow keys needed.
 - **Your keyboard.** Suggestions, dictation and the rest of the system keyboard. Type `/` to see the session's slash commands.
 - **A key that stays on your device.** Parley makes a P-256 key in the Secure Enclave. Install it on a server with your password once, or copy the public key into `~/.ssh/authorized_keys` yourself.
+- **Locked when you leave it.** Parley asks for Face ID, Touch ID or your passcode when it opens and when you come back to it. A device without a passcode can't open it.
 - **Host keys checked.** The first connection shows the server's fingerprint for you to confirm. If the key changes later, Parley refuses to connect.
 - **Pick up where you left off.** Parley remembers each server's last session and continues it with `--resume`.
 - **Images.** Paste a screenshot into the message box, or pick photos with **+**, and Claude sees them.
@@ -75,8 +76,8 @@ Run the package tests with `cd ParleyKit && swift test`.
 - A conversation continued from an earlier process (`--resume`) doesn't show messages from before it.
 - **Subagents are summarized.** A subagent's own tool calls aren't shown in the conversation; its result is.
 - **One key per device**, and no SSH agent forwarding, jump hosts or password storage.
-- **The side shell doesn't outlive the connection.** Like any SSH session, it ends when iOS closes the connection in the background; tap **Reconnect**. For something that must keep running, start `tmux` in it.
-- **Run in Shell and several lines.** zsh and bash take a multi-line paste whole and wait for Return. A shell without bracketed paste gets only the first line, so nothing runs unseen.
+- **The side shell doesn't outlive the connection.** Like any SSH session, it ends when iOS closes the connection in the background; tap **Reconnect**. Programs in it can't read or set the clipboard. For something that must keep running, start `tmux` in it.
+- **Run in Shell and several lines.** zsh and bash take a multi-line paste whole and wait for Return. A shell without bracketed paste would run them straight away, so Parley refuses and says so.
 
 ## Ideas
 
