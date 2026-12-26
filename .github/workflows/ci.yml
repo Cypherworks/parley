@@ -1,0 +1,39 @@
+# The package tests and an unsigned build of the app, on every PR and push to
+# main. No secrets, and nothing is signed or published.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+
+jobs:
+  test:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Both jobs use only the versions pinned in ParleyKit/Package.resolved.
+      - run: swift test --package-path ParleyKit --force-resolved-versions
+
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Compiles SwiftTerm's Metal shader. The runner may not have it.
+      - run: xcodebuild -downloadComponent MetalToolchain
+      - run: >-
+          xcodebuild build -project Parley.xcodeproj -scheme Parley
+          -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+          -onlyUsePackageVersionsFromResolvedFile
