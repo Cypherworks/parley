@@ -188,6 +188,14 @@ import Testing
         #expect(state(transcript) == .denied)
     }
 
+    /// Another device allowed it first, and Claude Code goes by the first answer.
+    @Test func aCommandThatRanIsNotShownAsDenied() {
+        var transcript = asked()
+        transcript.resolvePermission(requestId: "p1", state: .denied)
+        transcript.apply(["type": "user", "message": ["role": "user", "content": [["type": "tool_result", "tool_use_id": "t1", "content": "x"]]]])
+        #expect(state(transcript) == .allowed)
+    }
+
     @Test func aRequestInterruptedBeforeItWasAnsweredWasNotAllowed() {
         var transcript = asked()
         transcript.apply(interrupted)

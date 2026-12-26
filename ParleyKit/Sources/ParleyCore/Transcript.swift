@@ -537,11 +537,11 @@ public struct Transcript: Sendable, Equatable {
         case .permission(var request):
             if refused {
                 request.state = .denied
-            } else if wasAllowed, [.pending, .denied].contains(request.state) {
+            } else if wasAllowed || !failed, [.pending, .denied].contains(request.state) {
                 request.state = .allowed
             } else if request.state == .pending {
-                // A failure here may be a turn stopped before anyone answered.
-                request.state = failed ? .cancelled : .allowed
+                // It may have been stopped before anyone answered, or allowed elsewhere and failed.
+                request.state = .cancelled
             }
             items[position].kind = .permission(request)
         case .question(var request) where request.state == .pending:

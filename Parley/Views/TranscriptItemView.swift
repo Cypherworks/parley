@@ -240,7 +240,7 @@ private struct PermissionCard: View {
             case .denied:
                 outcome("Denied", "xmark")
             case .cancelled:
-                outcome("No longer needed", "minus.circle")
+                outcome("Not answered here", "minus.circle")
             }
         }
         .padding(14)
@@ -339,7 +339,7 @@ private struct QuestionCard: View {
             case .declined:
                 Label("Skipped", systemImage: "xmark").font(.footnote).foregroundStyle(.secondary)
             case .cancelled:
-                Label("No longer needed", systemImage: "minus.circle").font(.footnote).foregroundStyle(.secondary)
+                Label("Not answered here", systemImage: "minus.circle").font(.footnote).foregroundStyle(.secondary)
             }
         }
         .padding(14)
